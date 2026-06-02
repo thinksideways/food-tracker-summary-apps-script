@@ -20,8 +20,13 @@ To fix this I've created a workbook on Google Sheets with two sheets:
 ![Google Calendar Individual Days Meals Event](meals-event-example.png)
 
 Special note: 
+
+Since this repo has a few clones out there now I just want to draw attention to this section.  For the daily summary and daily calendar meals to work you need a couple Script Properties and a Trigger.
+
 I'm using a built in Apps Script feature called Script Properties:
 
 `SPREADSHEET_ID` is mapped to a specific Google Sheet via this feature to prevent leaked IDs on GitHub.
 `GMAIL_EMAIL_ADDRESS` is the target Calendar's associated email address.
 
+The trigger I'm using is an on change of the Daily Meals sheet, this is the basic config you'll want:
+![Example of update trigger](trigger-example.png)
