@@ -23,12 +23,13 @@ function getFirestoreInstance() {
 
 /**
  * Main function to read food tracking data from Google Sheets (READ ONLY) 
- * and update Firestore with ONLY the most recent day's data.
+ * and sync missing or updated records to Firestore.
  *
- * Guardrails:
- * - Operates strictly on the single most recent date present in each sheet.
- * - Leaves all historical Firestore data untouched.
- * - Aborts safely if sheets are empty or corrupted.
+ * Smart Propagation Logic:
+ * - Checks existing document dates in Firestore.
+ * - Detects and backfills any dates present in Google Sheets that are missing in Firestore.
+ * - Always updates the latest date (today's data) to capture newly added items.
+ * - NEVER writes to Google Sheets (Sheets is 100% read-only).
  */
 function propogateFirestore() {
   const scriptProperties = PropertiesService.getScriptProperties();
@@ -49,27 +50,27 @@ function propogateFirestore() {
     return;
   }
 
-  Logger.log("Starting latest-day Firestore sync from Spreadsheet ID: " + spreadsheetId);
+  Logger.log("Starting smart Firestore propagation from Spreadsheet ID: " + spreadsheetId);
 
-  // 1. Sync latest day from "Daily Meals" sheet -> "meals" collection
+  // 1. Sync missing & latest days from "Daily Meals" sheet -> "meals" collection
   try {
-    syncLatestDailyMeals(ss, firestore, timeZone);
+    syncDailyMeals(ss, firestore, timeZone);
   } catch (e) {
-    Logger.log("Error during syncLatestDailyMeals: " + e.toString());
+    Logger.log("Error during syncDailyMeals: " + e.toString());
   }
 
-  // 2. Sync latest day from "Daily Summary" sheet -> "summaries" collection
+  // 2. Sync missing & latest days from "Daily Summary" sheet -> "summaries" collection
   try {
-    syncLatestDailySummary(ss, firestore, timeZone);
+    syncDailySummary(ss, firestore, timeZone);
   } catch (e) {
-    Logger.log("Error during syncLatestDailySummary: " + e.toString());
+    Logger.log("Error during syncDailySummary: " + e.toString());
   }
 
-  // 3. Sync latest day from "Weigh In" sheet -> "weigh-ins" collection
+  // 3. Sync missing & latest days from "Weigh In" sheet -> "weigh-ins" collection
   try {
-    syncLatestWeighIns(ss, firestore, timeZone);
+    syncWeighIns(ss, firestore, timeZone);
   } catch (e) {
-    Logger.log("Error during syncLatestWeighIns: " + e.toString());
+    Logger.log("Error during syncWeighIns: " + e.toString());
   }
 
   // 4. Sync "Rolling Metrics" sheet -> "rolling-metrics" collection (single document)
@@ -79,14 +80,40 @@ function propogateFirestore() {
     Logger.log("Error during syncRollingMetrics: " + e.toString());
   }
 
-  Logger.log("Latest-day Firestore sync completed successfully.");
+  Logger.log("Smart Firestore propagation completed successfully.");
 }
 
 /**
- * Reads "Daily Meals" sheet, identifies the most recent date, 
- * and deposits ONLY that date's meal records into "meals".
+ * Helper to fetch existing document dates from a Firestore collection.
  */
-function syncLatestDailyMeals(ss, firestore, timeZone) {
+function getFirestoreExistingDates(firestore, collectionName, isMealCollection) {
+  const existingDates = new Set();
+  try {
+    const docs = firestore.getDocuments(collectionName) || [];
+    docs.forEach(doc => {
+      let docId = doc.name ? doc.name.split('/').pop() : "";
+      if (!docId) return;
+
+      if (isMealCollection) {
+        // Meals document ID format: YYYY-MM-DD_1
+        const parts = docId.split('_');
+        if (parts[0]) existingDates.add(parts[0]);
+      } else {
+        // Summaries / Weigh-ins document ID format: YYYY-MM-DD
+        existingDates.add(docId);
+      }
+    });
+  } catch (e) {
+    Logger.log(`Warning: Failed to fetch existing Firestore dates for ${collectionName}: ${e.toString()}`);
+  }
+  return existingDates;
+}
+
+/**
+ * Reads "Daily Meals" sheet (READ ONLY), compares dates with Firestore,
+ * and deposits all missing dates + the latest date into "meals".
+ */
+function syncDailyMeals(ss, firestore, timeZone) {
   const mealsSheet = ss.getSheetByName('Daily Meals');
   if (!mealsSheet) {
     Logger.log("Warning: 'Daily Meals' sheet not found. Skipping meals sync.");
@@ -95,11 +122,10 @@ function syncLatestDailyMeals(ss, firestore, timeZone) {
 
   const data = mealsSheet.getDataRange().getValues();
   if (!data || data.length <= 1) {
-    Logger.log("No data found in 'Daily Meals' sheet. Aborting meals sync to protect Firestore.");
+    Logger.log("No data found in 'Daily Meals' sheet. Aborting meals sync.");
     return;
   }
 
-  // Parse rows and find the latest date
   const rowsByDate = {};
   let latestDateStr = null;
 
@@ -134,40 +160,44 @@ function syncLatestDailyMeals(ss, firestore, timeZone) {
     }
   }
 
-  if (!latestDateStr || !rowsByDate[latestDateStr]) {
+  if (!latestDateStr) {
     Logger.log("No valid dates found in 'Daily Meals' sheet.");
     return;
   }
 
-  const latestData = rowsByDate[latestDateStr];
-  Logger.log("Most recent date in 'Daily Meals': " + latestDateStr + " (" + latestData.meals.length + " meal(s)).");
+  const existingDates = getFirestoreExistingDates(firestore, 'meals', true);
+  const targetDates = Object.keys(rowsByDate).filter(d => !existingDates.has(d) || d === latestDateStr).sort();
 
-  for (let idx = 0; idx < latestData.meals.length; idx++) {
-    const meal = latestData.meals[idx];
-    const docId = latestDateStr + "_" + (idx + 1);
+  Logger.log(`'Daily Meals' sync target dates (${targetDates.length}): [${targetDates.join(', ')}]`);
 
-    const mealDoc = {
-      date: latestData.dateObj,
-      dateString: latestDateStr,
-      mealDescription: meal.description,
-      calories: meal.calories,
-      protein: meal.protein,
-      carbs: meal.carbs,
-      fat: meal.fat,
-      fiber: meal.fiber
-    };
+  for (const dateStr of targetDates) {
+    const dateData = rowsByDate[dateStr];
+    for (let idx = 0; idx < dateData.meals.length; idx++) {
+      const meal = dateData.meals[idx];
+      const docId = dateStr + "_" + (idx + 1);
 
-    firestore.createDocument("meals/" + docId, mealDoc);
+      const mealDoc = {
+        date: dateData.dateObj,
+        dateString: dateStr,
+        mealDescription: meal.description,
+        calories: meal.calories,
+        protein: meal.protein,
+        carbs: meal.carbs,
+        fat: meal.fat,
+        fiber: meal.fiber
+      };
+
+      firestore.createDocument("meals/" + docId, mealDoc);
+    }
+    Logger.log(`Deposited ${dateData.meals.length} meal(s) for ${dateStr} into 'meals'.`);
   }
-
-  Logger.log("Deposited " + latestData.meals.length + " meal(s) for " + latestDateStr + " into 'meals'.");
 }
 
 /**
- * Reads "Daily Summary" sheet, identifies the most recent date, 
- * and deposits ONLY that date's summary record into "summaries".
+ * Reads "Daily Summary" sheet (READ ONLY), compares dates with Firestore,
+ * and deposits all missing dates + the latest date into "summaries".
  */
-function syncLatestDailySummary(ss, firestore, timeZone) {
+function syncDailySummary(ss, firestore, timeZone) {
   const summarySheet = ss.getSheetByName("Daily Summary");
   if (!summarySheet) {
     Logger.log("Warning: 'Daily Summary' sheet not found. Skipping summary sync.");
@@ -176,12 +206,12 @@ function syncLatestDailySummary(ss, firestore, timeZone) {
 
   const data = summarySheet.getDataRange().getValues();
   if (!data || data.length <= 1) {
-    Logger.log("No data found in 'Daily Summary' sheet. Aborting summary sync to protect Firestore.");
+    Logger.log("No data found in 'Daily Summary' sheet. Aborting summary sync.");
     return;
   }
 
+  const rowsByDate = {};
   let latestDateStr = null;
-  let latestSummaryRow = null;
 
   for (let i = 1; i < data.length; i++) {
     const row = data[i];
@@ -189,48 +219,55 @@ function syncLatestDailySummary(ss, firestore, timeZone) {
     if (!dateParsed) continue;
 
     const dateStr = dateParsed.dateStr;
+    rowsByDate[dateStr] = {
+      dateObj: dateParsed.dateObj,
+      dateStr: dateStr,
+      jsonSummary: String(row[1] || "").trim(),
+      calories: parseDouble(row[2]),
+      protein: parseDouble(row[3]),
+      carbs: parseDouble(row[4]),
+      fat: parseDouble(row[5]),
+      fiber: parseDouble(row[6])
+    };
+
     if (!latestDateStr || dateStr > latestDateStr) {
       latestDateStr = dateStr;
-      latestSummaryRow = {
-        dateObj: dateParsed.dateObj,
-        dateStr: dateStr,
-        jsonSummary: String(row[1] || "").trim(),
-        calories: parseDouble(row[2]),
-        protein: parseDouble(row[3]),
-        carbs: parseDouble(row[4]),
-        fat: parseDouble(row[5]),
-        fiber: parseDouble(row[6])
-      };
     }
   }
 
-  if (!latestDateStr || !latestSummaryRow) {
+  if (!latestDateStr) {
     Logger.log("No valid dates found in 'Daily Summary' sheet.");
     return;
   }
 
-  Logger.log("Most recent date in 'Daily Summary': " + latestDateStr);
+  const existingDates = getFirestoreExistingDates(firestore, 'summaries', false);
+  const targetDates = Object.keys(rowsByDate).filter(d => !existingDates.has(d) || d === latestDateStr).sort();
 
-  const summaryDoc = {
-    date: latestSummaryRow.dateObj,
-    dateString: latestSummaryRow.dateStr,
-    jsonFoodSummary: latestSummaryRow.jsonSummary,
-    calories: latestSummaryRow.calories,
-    protein: latestSummaryRow.protein,
-    carbs: latestSummaryRow.carbs,
-    fat: latestSummaryRow.fat,
-    fiber: latestSummaryRow.fiber
-  };
+  Logger.log(`'Daily Summary' sync target dates (${targetDates.length}): [${targetDates.join(', ')}]`);
 
-  firestore.createDocument("summaries/" + latestSummaryRow.dateStr, summaryDoc);
-  Logger.log("Deposited daily summary for " + latestSummaryRow.dateStr + " into 'summaries'.");
+  for (const dateStr of targetDates) {
+    const summaryRow = rowsByDate[dateStr];
+    const summaryDoc = {
+      date: summaryRow.dateObj,
+      dateString: summaryRow.dateStr,
+      jsonFoodSummary: summaryRow.jsonSummary,
+      calories: summaryRow.calories,
+      protein: summaryRow.protein,
+      carbs: summaryRow.carbs,
+      fat: summaryRow.fat,
+      fiber: summaryRow.fiber
+    };
+
+    firestore.createDocument("summaries/" + dateStr, summaryDoc);
+    Logger.log(`Deposited summary for ${dateStr} into 'summaries'.`);
+  }
 }
 
 /**
- * Reads "Weigh In" sheet, identifies the most recent date, 
- * and deposits ONLY that date's weigh-in record into "weigh-ins".
+ * Reads "Weigh In" sheet (READ ONLY), compares dates with Firestore,
+ * and deposits all missing dates + the latest date into "weigh-ins".
  */
-function syncLatestWeighIns(ss, firestore, timeZone) {
+function syncWeighIns(ss, firestore, timeZone) {
   const weighInSheet = ss.getSheetByName("Weigh In") || ss.getSheetByName("Weigh Ins");
   if (!weighInSheet) {
     Logger.log("Warning: 'Weigh In' sheet not found. Skipping weigh-in sync.");
@@ -239,12 +276,12 @@ function syncLatestWeighIns(ss, firestore, timeZone) {
 
   const data = weighInSheet.getDataRange().getValues();
   if (!data || data.length <= 1) {
-    Logger.log("No data found in 'Weigh In' sheet. Aborting weigh-in sync to protect Firestore.");
+    Logger.log("No data found in 'Weigh In' sheet. Aborting weigh-in sync.");
     return;
   }
 
+  const rowsByDate = {};
   let latestDateStr = null;
-  let latestWeighInRow = null;
 
   for (let i = 1; i < data.length; i++) {
     const row = data[i];
@@ -252,33 +289,40 @@ function syncLatestWeighIns(ss, firestore, timeZone) {
     if (!dateParsed) continue;
 
     const dateStr = dateParsed.dateStr;
+    rowsByDate[dateStr] = {
+      dateObj: dateParsed.dateObj,
+      dateStr: dateStr,
+      weight: parseDouble(row[1]),
+      isOfficialWeekly: parseBoolean(row[2])
+    };
+
     if (!latestDateStr || dateStr > latestDateStr) {
       latestDateStr = dateStr;
-      latestWeighInRow = {
-        dateObj: dateParsed.dateObj,
-        dateStr: dateStr,
-        weight: parseDouble(row[1]),
-        isOfficialWeekly: parseBoolean(row[2])
-      };
     }
   }
 
-  if (!latestDateStr || !latestWeighInRow) {
+  if (!latestDateStr) {
     Logger.log("No valid dates found in 'Weigh In' sheet.");
     return;
   }
 
-  Logger.log("Most recent date in 'Weigh In': " + latestDateStr);
+  const existingDates = getFirestoreExistingDates(firestore, 'weigh-ins', false);
+  const targetDates = Object.keys(rowsByDate).filter(d => !existingDates.has(d) || d === latestDateStr).sort();
 
-  const weighInDoc = {
-    date: latestWeighInRow.dateObj,
-    dateString: latestWeighInRow.dateStr,
-    weight: latestWeighInRow.weight,
-    isOfficialWeekly: latestWeighInRow.isOfficialWeekly
-  };
+  Logger.log(`'Weigh In' sync target dates (${targetDates.length}): [${targetDates.join(', ')}]`);
 
-  firestore.createDocument("weigh-ins/" + latestWeighInRow.dateStr, weighInDoc);
-  Logger.log("Deposited weigh-in for " + latestWeighInRow.dateStr + " into 'weigh-ins'.");
+  for (const dateStr of targetDates) {
+    const weighInRow = rowsByDate[dateStr];
+    const weighInDoc = {
+      date: weighInRow.dateObj,
+      dateString: weighInRow.dateStr,
+      weight: weighInRow.weight,
+      isOfficialWeekly: weighInRow.isOfficialWeekly
+    };
+
+    firestore.createDocument("weigh-ins/" + dateStr, weighInDoc);
+    Logger.log(`Deposited weigh-in for ${dateStr} into 'weigh-ins'.`);
+  }
 }
 
 /**
@@ -397,3 +441,131 @@ function parseBoolean(val) {
   }
   return false;
 }
+
+/**
+ * Standalone diagnostic function to compare dates in Google Sheets vs Firestore.
+ * Logs any discrepancies where dates exist in Sheets but are missing in Firestore (or vice-versa).
+ * Does NOT modify Firestore or Spreadsheet data.
+ */
+function auditSyncStatus() {
+  const scriptProperties = PropertiesService.getScriptProperties();
+  const spreadsheetId = scriptProperties.getProperty('SPREADSHEET_ID');
+
+  if (!spreadsheetId) {
+    Logger.log("Error: SPREADSHEET_ID script property is missing.");
+    return;
+  }
+
+  let firestore, ss, timeZone;
+  try {
+    firestore = getFirestoreInstance();
+    ss = SpreadsheetApp.openById(spreadsheetId);
+    timeZone = ss.getSpreadsheetTimeZone() || "UTC";
+  } catch (e) {
+    Logger.log("Error initializing Spreadsheet or Firestore instance for audit: " + e.toString());
+    return;
+  }
+
+  Logger.log("==========================================");
+  Logger.log("STARTING FIRESTORE VS SHEETS SYNC AUDIT");
+  Logger.log("==========================================");
+
+  auditCollection(ss, firestore, timeZone, {
+    sheetName: 'Daily Meals',
+    collectionName: 'meals',
+    isMealCollection: true
+  });
+
+  auditCollection(ss, firestore, timeZone, {
+    sheetName: 'Daily Summary',
+    collectionName: 'summaries',
+    isMealCollection: false
+  });
+
+  auditCollection(ss, firestore, timeZone, {
+    sheetName: 'Weigh In',
+    collectionName: 'weigh-ins',
+    isMealCollection: false,
+    altSheetName: 'Weigh Ins'
+  });
+
+  Logger.log("==========================================");
+  Logger.log("AUDIT COMPLETE");
+  Logger.log("==========================================");
+}
+
+/**
+ * Helper to audit a single sheet vs collection.
+ */
+function auditCollection(ss, firestore, timeZone, config) {
+  const sheetName = config.sheetName;
+  const collectionName = config.collectionName;
+
+  let sheet = ss.getSheetByName(sheetName);
+  if (!sheet && config.altSheetName) {
+    sheet = ss.getSheetByName(config.altSheetName);
+  }
+
+  if (!sheet) {
+    Logger.log(`[AUDIT] Sheet '${sheetName}' not found. Skipping.`);
+    return;
+  }
+
+  // 1. Get dates from Sheet
+  const data = sheet.getDataRange().getValues();
+  const sheetDatesSet = new Set();
+
+  for (let i = 1; i < data.length; i++) {
+    const row = data[i];
+    const dateParsed = parseSheetDate(row[0], timeZone);
+    if (!dateParsed) continue;
+    sheetDatesSet.add(dateParsed.dateStr);
+  }
+
+  const sheetDates = Array.from(sheetDatesSet).sort();
+  const latestSheetDate = sheetDates.length > 0 ? sheetDates[sheetDates.length - 1] : "N/A";
+
+  // 2. Get dates from Firestore
+  const firestoreDatesSet = new Set();
+  try {
+    const docs = firestore.getDocuments(collectionName) || [];
+    docs.forEach(doc => {
+      let docId = doc.name ? doc.name.split('/').pop() : "";
+      if (!docId) return;
+
+      if (config.isMealCollection) {
+        // Doc ID format for meals: YYYY-MM-DD_1
+        const parts = docId.split('_');
+        if (parts[0]) firestoreDatesSet.add(parts[0]);
+      } else {
+        // Doc ID format for summaries / weigh-ins: YYYY-MM-DD
+        firestoreDatesSet.add(docId);
+      }
+    });
+  } catch (e) {
+    Logger.log(`[AUDIT] Error fetching Firestore collection '${collectionName}': ${e.toString()}`);
+  }
+
+  const firestoreDates = Array.from(firestoreDatesSet).sort();
+  const latestFirestoreDate = firestoreDates.length > 0 ? firestoreDates[firestoreDates.length - 1] : "N/A";
+
+  // 3. Compare sets
+  const missingInFirestore = sheetDates.filter(d => !firestoreDatesSet.has(d));
+  const missingInSheet = firestoreDates.filter(d => !sheetDatesSet.has(d));
+
+  Logger.log(`\n--- [${sheetName} -> ${collectionName}] ---`);
+  Logger.log(`Sheet: ${sheetDates.length} unique date(s) | Latest date: ${latestSheetDate}`);
+  Logger.log(`Firestore: ${firestoreDates.length} unique date(s) | Latest date: ${latestFirestoreDate}`);
+
+  if (missingInFirestore.length > 0) {
+    Logger.log(`⚠️ DISCREPANCY: ${missingInFirestore.length} date(s) in Sheet missing from Firestore:`);
+    Logger.log(`   Missing dates: [${missingInFirestore.join(', ')}]`);
+  } else {
+    Logger.log(`✅ All ${sheetDates.length} sheet date(s) exist in Firestore.`);
+  }
+
+  if (missingInSheet.length > 0) {
+    Logger.log(`ℹ️ NOTE: ${missingInSheet.length} date(s) in Firestore not in Sheet: [${missingInSheet.join(', ')}]`);
+  }
+}
+
